@@ -1,0 +1,30 @@
+
+#include <windows.h>
+#include "../include/version.h"
+
+1 VERSIONINFO
+ FILEVERSION ARKOCR_FILE_VERSION
+ PRODUCTVERSION ARKOCR_FILE_VERSION
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Arknights OCR Recorder"
+            VALUE "FileVersion", ARKOCR_VERSION
+            VALUE "InternalName", "ArknightsOcrRecorder"
+            VALUE "OriginalFilename", "ArknightsOcrRecorder.exe"
+            VALUE "ProductName", "Arknights OCR Recorder"
+            VALUE "ProductVersion", ARKOCR_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
