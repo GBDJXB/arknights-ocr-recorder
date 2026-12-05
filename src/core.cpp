@@ -1,8 +1,48 @@
 #include "internal.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
+#include <format>
 #include <limits>
 
 namespace arkocr {
+std::uint64_t estimate_bytes_per_minute(std::int32_t width, std::int32_t height,
+                                      std::chrono::seconds interval, double bytes_per_pixel) {
+    if (width <= 0 || height <= 0 || interval.count() <= 0 || !(bytes_per_pixel > 0.0)) return 0;
+    const auto bytes = std::round(static_cast<double>(width) * height * bytes_per_pixel * 60.0 /
+                                  static_cast<double>(interval.count()));
+    constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
+    if (bytes >= static_cast<double>(max_bytes)) return max_bytes;
+    return static_cast<std::uint64_t>(bytes);
+}
+
+std::string format_bytes(std::uint64_t bytes) {
+    if (bytes == 0) return "0 B";
+    constexpr std::array units{"B", "KB", "MB", "GB"};
+    auto value = static_cast<double>(bytes);
+    std::size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < units.size()) {
+        value /= 1024.0;
+        ++unit;
+    }
+    return std::format("{:.1f} {}", value, units[unit]);
+}
+
+bool is_onedrive_path(const fs::path& folder, std::span<const fs::path> onedrive_roots) {
+    if (!folder.is_absolute()) return false;
+    const auto normalized = folder.lexically_normal();
+    return std::any_of(onedrive_roots.begin(), onedrive_roots.end(), [&](const fs::path& root) {
+        if (!root.is_absolute()) return false;
+        auto prefix = root.lexically_normal();
+        if (!prefix.has_filename() && prefix != prefix.root_path()) prefix = prefix.parent_path();
+        return std::mismatch(prefix.begin(), prefix.end(), normalized.begin(), normalized.end(),
+            [](const fs::path& a, const fs::path& b) {
+                return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+            }).first == prefix.end();
+    });
+}
+
 std::size_t pixel_bytes(std::int32_t width, std::int32_t height) {
     // Bound allocations before multiplication or conversion to Windows UINT.
     constexpr std::size_t max_bytes = std::numeric_limits<UINT>::max();

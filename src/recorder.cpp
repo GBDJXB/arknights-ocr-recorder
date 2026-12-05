@@ -1,5 +1,6 @@
 
 #include "internal.hpp"
+#include <algorithm>
 
 namespace arkocr {
 namespace {
@@ -48,10 +49,10 @@ void Recorder::publish(const RecorderStatus& status) {
     status_ = status;
 }
 
-void Recorder::recover(const fs::path& output_dir) { launch(output_dir, true); }
-void Recorder::start(const fs::path& output_dir) { launch(output_dir, false); }
+void Recorder::recover(const fs::path& output_dir) { launch(output_dir, std::nullopt); }
+void Recorder::start(const fs::path& output_dir, std::chrono::seconds interval) { launch(output_dir, interval); }
 
-void Recorder::launch(const fs::path& output_dir, bool recover_only) {
+void Recorder::launch(const fs::path& output_dir, std::optional<std::chrono::seconds> interval) {
     const auto state = snapshot().state;
     if (state == RecorderState::WaitingForGame || state == RecorderState::Recording ||
         state == RecorderState::Packaging) return;
@@ -61,11 +62,11 @@ void Recorder::launch(const fs::path& output_dir, bool recover_only) {
         std::lock_guard lock(mutex_);
         stop_requested_ = false;
         status_ = {};
-        status_.state = recover_only ? RecorderState::Packaging : RecorderState::WaitingForGame;
-        if (recover_only) status_.message = "正在检查未完成的数据包… / Checking for unfinished packages…";
+        status_.state = interval ? RecorderState::WaitingForGame : RecorderState::Packaging;
+        if (!interval) status_.message = "正在检查未完成的数据包… / Checking for unfinished packages…";
     }
     try {
-        worker_ = std::thread(&Recorder::run, this, output_dir, recover_only);
+        worker_ = std::thread(&Recorder::run, this, output_dir, interval);
     } catch (const std::exception& error) {
         RecorderStatus failed;
         failed.state = RecorderState::Failed;
@@ -74,7 +75,7 @@ void Recorder::launch(const fs::path& output_dir, bool recover_only) {
     }
 }
 
-void Recorder::run(const fs::path& output_dir, bool recover_only) {
+void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::seconds> interval) {
     RecorderStatus status;
     try {
         std::exception_ptr recovery_error;
@@ -95,7 +96,7 @@ void Recorder::run(const fs::path& output_dir, bool recover_only) {
         }
         if (recovery_error) std::rethrow_exception(recovery_error);
         status.message.clear();
-        if (recover_only) {
+        if (!interval) {
             status.state = status.last_package.empty() ? RecorderState::Idle : RecorderState::Done;
             publish(status);
             return;
@@ -107,15 +108,18 @@ void Recorder::run(const fs::path& output_dir, bool recover_only) {
             publish(status);
             return;
         }
-        auto package = PackageWriter::create(output_dir);
+        auto package = PackageWriter::create(output_dir, *interval);
         std::unique_ptr<WgcStream> stream;
         std::optional<GameWindow> target;
         std::string stop_reason;
-        for (;;) {
-            {
-                std::lock_guard lock(mutex_);
-                if (stop_requested_) break;
-            }
+        const auto stopping = [this] {
+            std::lock_guard lock(mutex_);
+            return stop_requested_;
+        };
+        using Clock = std::chrono::steady_clock;
+        auto next_capture = Clock::now();
+        while (!stopping()) {
+            const auto next_window_check = Clock::now() + 1s;
             if (low_space(output_dir)) {
                 stop_reason = low_space_message;
                 break;
@@ -140,25 +144,30 @@ void Recorder::run(const fs::path& output_dir, bool recover_only) {
                     try {
                         stream = std::make_unique<WgcStream>(game);
                         target = game;
+                        next_capture = std::max(next_capture, next_window_check);
                     } catch (const Error&) {
                         // A window can close or resize between enumeration and WGC setup.
                         const auto after = find_game_window();
                         if (after.window && same_window(game, *after.window)) throw;
                     }
-                } else if (auto frame = stream->latest()) {
-                    const auto after = find_game_window();
-                    if (after.window && same_window(game, *after.window) && !stream->size_changed()) {
-                        package.add_frame(*frame, *after.window);
-                        if (status.frames == package.frame_count()) ++status.duplicates;
-                        status.frames = package.frame_count();
-                        status.bytes = package.bytes();
-                    } else {
-                        stream.reset();
-                        status.state = RecorderState::WaitingForGame;
-                        status.client_size.reset();
-                        status.message = after.kind == WindowSearch::Many
-                            ? "检测到多个游戏窗口 / Multiple game windows detected"
-                            : "等待游戏窗口 / Waiting for the game window";
+                } else if (Clock::now() >= next_capture && !stopping()) {
+                    next_capture = Clock::now() + *interval;
+                    if (auto frame = stream->latest()) {
+                        const auto after = find_game_window();
+                        if (after.window && same_window(game, *after.window) && !stream->size_changed()) {
+                            if (stopping()) break;
+                            package.add_frame(*frame, *after.window);
+                            if (status.frames == package.frame_count()) ++status.duplicates;
+                            status.frames = package.frame_count();
+                            status.bytes = package.bytes();
+                        } else {
+                            stream.reset();
+                            status.state = RecorderState::WaitingForGame;
+                            status.client_size.reset();
+                            status.message = after.kind == WindowSearch::Many
+                                ? "检测到多个游戏窗口 / Multiple game windows detected"
+                                : "等待游戏窗口 / Waiting for the game window";
+                        }
                     }
                 }
             }
@@ -167,8 +176,9 @@ void Recorder::run(const fs::path& output_dir, bool recover_only) {
                 stop_reason = "已达到单包帧数上限。 / Package frame limit reached.";
                 break;
             }
+            const auto next_check = stream ? std::min(next_window_check, next_capture) : next_window_check;
             std::unique_lock lock(mutex_);
-            if (wake_.wait_for(lock, 1s, [this] { return stop_requested_; })) break;
+            if (wake_.wait_until(lock, next_check, [this] { return stop_requested_; })) break;
         }
         status.state = RecorderState::Packaging;
         status.message.clear();

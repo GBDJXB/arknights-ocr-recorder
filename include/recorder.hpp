@@ -31,6 +31,15 @@ enum class WindowSearch { None, One, Many };
 struct FindResult { WindowSearch kind; std::optional<GameWindow> window; };
 FindResult find_game_window();
 
+inline constexpr auto min_capture_interval = std::chrono::seconds{1};
+inline constexpr auto max_capture_interval = std::chrono::seconds{10};
+inline constexpr auto default_capture_interval = std::chrono::seconds{3};
+
+std::uint64_t estimate_bytes_per_minute(std::int32_t width, std::int32_t height,
+                                      std::chrono::seconds interval, double bytes_per_pixel);
+std::string format_bytes(std::uint64_t bytes);
+bool is_onedrive_path(const fs::path& folder, std::span<const fs::path> onedrive_roots);
+
 struct Frame {
     std::int32_t width{}, height{};
     std::vector<std::uint8_t> rgb;
@@ -55,7 +64,7 @@ std::string new_package_id();
 
 class PackageWriter {
 public:
-    static PackageWriter create(const fs::path& output_dir);
+    static PackageWriter create(const fs::path& output_dir, std::chrono::seconds interval);
     ~PackageWriter();
     PackageWriter(PackageWriter&&) noexcept;
     void add_frame(const Frame&, const GameWindow&);
@@ -85,14 +94,14 @@ class Recorder {
 public:
     ~Recorder();
     void recover(const fs::path& output_dir);
-    void start(const fs::path& output_dir);
+    void start(const fs::path& output_dir, std::chrono::seconds interval);
     void request_stop();
     RecorderStatus snapshot() const;
 
 private:
-    void run(const fs::path& output_dir, bool recover_only);
+    void run(const fs::path& output_dir, std::optional<std::chrono::seconds> interval);
     void publish(const RecorderStatus&);
-    void launch(const fs::path&, bool recover_only);
+    void launch(const fs::path&, std::optional<std::chrono::seconds> interval);
 
     mutable std::mutex mutex_;
     std::condition_variable wake_;

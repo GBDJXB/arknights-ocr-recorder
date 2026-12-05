@@ -50,7 +50,7 @@
   <ItemGroup>
     <ClCompile Include="src\core.cpp" />
     <ClCompile Include="src\package.cpp" />
-    <ClCompile Include="src\png.cpp" />
+    <ClCompile Include="src\jpeg.cpp" />
     <ClCompile Include="src\recorder.cpp" />
     <ClCompile Include="src\stored_zip.cpp" />
     <ClCompile Include="src\wgc.cpp" />

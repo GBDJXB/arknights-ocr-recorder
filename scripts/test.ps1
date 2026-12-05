@@ -16,7 +16,11 @@ function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
-function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered) {
+function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$IntervalMs, [switch]$Legacy) {
+    $extension = if ($Legacy) { 'png' } else { 'jpg' }
+    $schema = if ($Legacy) { 'arkocr-package/1' } else { 'arkocr-package/2' }
+    $format = if ($Legacy) { 'PNG RGB8' } else { 'jpeg_q95_444' }
+    $tolerance = if ($Legacy) { 0 } else { 8 }
     $dir = Join-Path $fixtures $Name
     $zips = @(Get-ChildItem -LiteralPath $dir -Filter '*.zip')
     Require ($zips.Count -eq 1) "Expected one ZIP for $Name."
@@ -26,7 +30,7 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered) {
     $expected = @("$id/manifest.json")
     for ($i = 1; $i -le $Frames; ++$i) {
         $base = "$id/frames/{0:000000}" -f $i
-        $expected += "$base.png", "$base.json"
+        $expected += "$base.$extension", "$base.json"
     }
 
     $raw = [IO.File]::ReadAllBytes($path)
@@ -74,18 +78,26 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered) {
                     try {
                         $stream.CopyTo($memory)
                         $bytes = $memory.ToArray()
-                        Require ([Convert]::ToBase64String($bytes) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($extracted))) "PNG content differs for $($entry.FullName)."
-                        Require ($bytes[24] -eq 8 -and $bytes[25] -eq 2) 'Expected RGB8 PNG.'
+                        Require ([Convert]::ToBase64String($bytes) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($extracted))) "Image content differs for $($entry.FullName)."
+                        if ($Legacy) {
+                            Require ($bytes[24] -eq 8 -and $bytes[25] -eq 2) 'Expected RGB8 PNG.'
+                        } else {
+                            Require ($bytes[0] -eq 255 -and $bytes[1] -eq 216) 'Expected JPEG SOI.'
+                        }
                         $memory.Position = 0
                         $image = [Drawing.Bitmap]::new($memory)
                         try {
                             $index = [int][IO.Path]::GetFileNameWithoutExtension($entry.Name)
                             $width = if ($index -eq 4) { 4 } else { 3 }
                             $color = if ($index -eq 2) { 'Blue' } elseif ($index -eq 4) { 'Black' } else { 'Red' }
-                            Require ($image.Width -eq $width -and $image.Height -eq 2) 'Unexpected PNG dimensions.'
+                            $expectedColor = [Drawing.Color]::FromName($color)
+                            Require ($image.Width -eq $width -and $image.Height -eq 2) 'Unexpected image dimensions.'
                             for ($y = 0; $y -lt $image.Height; ++$y) {
                                 for ($x = 0; $x -lt $image.Width; ++$x) {
-                                    Require ($image.GetPixel($x, $y).ToArgb() -eq [Drawing.Color]::FromName($color).ToArgb()) 'Unexpected PNG RGB values.'
+                                    $pixel = $image.GetPixel($x, $y)
+                                    Require (([Math]::Abs([int]$pixel.R - $expectedColor.R) -le $tolerance) -and
+                                             ([Math]::Abs([int]$pixel.G - $expectedColor.G) -le $tolerance) -and
+                                             ([Math]::Abs([int]$pixel.B - $expectedColor.B) -le $tolerance)) 'Unexpected RGB values.'
                                 }
                             }
                         } finally { $image.Dispose() }
@@ -96,9 +108,13 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered) {
     } finally { $zip.Dispose() }
 
     $manifest = $metadata['manifest.json']
-    Require ($manifest.schema -ceq 'arkocr-package/1' -and $manifest.package_id -ceq $id) "Invalid manifest identity for $Name."
+    Require ($manifest.schema -ceq $schema -and $manifest.package_id -ceq $id) "Invalid manifest identity for $Name."
     Require ($manifest.recovered -eq $Recovered -and $manifest.frame_count -eq $Frames) "Invalid manifest result for $Name."
-    Require ($manifest.capture.interval_ms -eq 1000 -and $manifest.capture.region -ceq 'client' -and $manifest.capture.cursor -eq $false) 'Unexpected capture settings.'
+    $version = if ($Legacy) { '0.1.0' } else { '0.2.0' }
+    Require ($manifest.recorder_version -ceq $version) "Unexpected recorder version for $Name."
+    Require ($manifest.capture.interval_ms -eq $IntervalMs -and $manifest.capture.format -ceq $format -and
+             $manifest.capture.dedupe -ceq 'exact' -and $manifest.capture.region -ceq 'client' -and
+             $manifest.capture.cursor -eq $false) "Unexpected capture settings for $Name."
     # Match raw text: PowerShell 7 ConvertFrom-Json turns ISO-8601 strings into DateTime.
     Require ($raw['manifest.json'] -match ('"{0}"\s*:\s*"\d{{4}}-\d\d-\d\dT[^"]*Z"' -f 'started_at_utc') -and $raw['manifest.json'] -match ('"{0}"\s*:\s*"\d{{4}}-\d\d-\d\dT[^"]*Z"' -f 'finished_at_utc')) 'Expected UTC manifest timestamps.'
     Require (@($manifest.client_sizes).Count -eq $(if ($Frames -eq 4) { 2 } elseif ($Frames) { 1 } else { 0 })) "Unexpected size groups for $Name."
@@ -119,7 +135,8 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered) {
     Write-Host "PASS $Name ZIP64 via .NET ZipFile and tar.exe ($Frames frames)"
 }
 
-Check-Fixture 'normal' 4 $false
-Check-Fixture 'recovered' 2 $true
-Check-Fixture 'empty' 0 $true
+Check-Fixture 'normal' 4 $false 4000
+Check-Fixture 'recovered' 2 $true 7000
+Check-Fixture 'empty' 0 $true 3000
+Check-Fixture 'legacy' 1 $true 1000 -Legacy
 Write-Host "All offline tests passed. Fixtures: $fixtures"

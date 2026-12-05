@@ -28,7 +28,7 @@ std::string os_version();
 std::size_t pixel_bytes(std::int32_t width, std::int32_t height);
 Frame frame_from_bgra_rows(std::int32_t width, std::int32_t height, std::span<const std::uint8_t> pixels,
                            std::uint32_t row_pitch, std::int32_t crop_x, std::int32_t crop_y);
-std::vector<std::uint8_t> encode_png(const Frame&);
+std::vector<std::uint8_t> encode_jpeg(const Frame&);
 
 struct ClientCrop {
     LONG left, top, width, height, frame_width, frame_height;

@@ -6,6 +6,7 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <limits>
 
 namespace {
 using namespace arkocr;
@@ -14,8 +15,9 @@ using Microsoft::WRL::ComPtr;
 constexpr wchar_t app_title[] = L"明日方舟 OCR 录制器 / Arknights OCR Recorder";
 constexpr wchar_t window_class[] = L"ArknightsOcrRecorder.Main";
 constexpr UINT_PTR refresh_timer = 1;
+constexpr double initial_bytes_per_pixel = 0.37;
 
-enum Control : int { Browse = 101, Start, Stop, OpenFolder };
+enum Control : int { Browse = 101, Start, Stop, OpenFolder, Interval };
 
 struct ComApartment {
     ComApartment() {
@@ -33,10 +35,21 @@ fs::path known_folder(REFKNOWNFOLDERID folder) {
     return fs::path(path.get()) / L"ArknightsOcrRecorder";
 }
 
+fs::path environment_path(const wchar_t* name) {
+    const auto size = GetEnvironmentVariableW(name, nullptr, 0);
+    if (!size) return {};
+    std::wstring value(size, L'\0');
+    const auto length = GetEnvironmentVariableW(name, value.data(), size);
+    if (!length || length >= size) return {};
+    value.resize(length);
+    return fs::path(value);
+}
+
 class Settings {
 public:
     Settings() : file_(known_folder(FOLDERID_LocalAppData) / L"settings.ini") {
-        const auto fallback = known_folder(FOLDERID_Documents);
+        const auto profile = environment_path(L"USERPROFILE");
+        const auto fallback = profile.is_absolute() ? profile / L"ArknightsOcrRecorder" : known_folder(FOLDERID_Profile);
         std::wstring value(32768, L'\0');
         const auto length = GetPrivateProfileStringW(L"Recorder", L"OutputFolder", fallback.c_str(),
             value.data(), static_cast<DWORD>(value.size()), file_.c_str());
@@ -44,6 +57,10 @@ public:
         output = fs::path(value);
         if (!output.is_absolute()) output = fallback;
         consent = GetPrivateProfileIntW(L"Recorder", L"Consent", 0, file_.c_str()) == 1;
+        const auto stored_interval = std::chrono::seconds{GetPrivateProfileIntW(
+            L"Recorder", L"IntervalSeconds", static_cast<INT>(default_capture_interval.count()), file_.c_str())};
+        if (stored_interval >= min_capture_interval && stored_interval <= max_capture_interval)
+            interval = stored_interval;
     }
 
     void save() const {
@@ -57,14 +74,17 @@ public:
                 throw Error("settings", "Cannot create settings.ini.");
             }
         }
+        const auto seconds = std::to_wstring(interval.count());
         if (!WritePrivateProfileStringW(L"Recorder", L"OutputFolder", output.c_str(), file_.c_str()) ||
-            !WritePrivateProfileStringW(L"Recorder", L"Consent", consent ? L"1" : L"0", file_.c_str())) {
+            !WritePrivateProfileStringW(L"Recorder", L"Consent", consent ? L"1" : L"0", file_.c_str()) ||
+            !WritePrivateProfileStringW(L"Recorder", L"IntervalSeconds", seconds.c_str(), file_.c_str())) {
             throw Error("settings", "Cannot save settings.ini.");
         }
     }
 
     fs::path output;
     bool consent = false;
+    std::chrono::seconds interval = default_capture_interval;
 private:
     fs::path file_;
 };
@@ -99,7 +119,7 @@ public:
         wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         if (!RegisterClassExW(&wc)) return false;
         const UINT dpi = GetDpiForSystem();
-        RECT bounds{0, 0, MulDiv(740, dpi, 96), MulDiv(320, dpi, 96)};
+        RECT bounds{0, 0, MulDiv(740, dpi, 96), MulDiv(440, dpi, 96)};
         constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         AdjustWindowRectExForDpi(&bounds, style, FALSE, 0, dpi);
         const auto window = CreateWindowExW(0, window_class, app_title, style,
@@ -143,6 +163,17 @@ private:
         folder_label_ = control(L"STATIC", L"保存位置 / Save folder", SS_LEFT);
         path_ = control(L"EDIT", settings_.output.c_str(), ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, 0, WS_EX_CLIENTEDGE);
         browse_ = control(L"BUTTON", L"浏览… / Browse…", BS_PUSHBUTTON | WS_TABSTOP, Browse);
+        folder_warning_ = control(L"STATIC",
+            L"该文件夹由 OneDrive 同步，数据包会上传到云端，占用云空间。 / This folder syncs to OneDrive.",
+            SS_LEFT | SS_NOPREFIX);
+        update_folder_warning();
+        interval_label_ = control(L"STATIC", L"", SS_LEFT);
+        slider_ = control(TRACKBAR_CLASSW, L"截图间隔 / Capture interval", TBS_AUTOTICKS | WS_TABSTOP, Interval);
+        SendMessageW(slider_, TBM_SETRANGE, TRUE,
+            MAKELPARAM(min_capture_interval.count(), max_capture_interval.count()));
+        SendMessageW(slider_, TBM_SETPOS, TRUE, settings_.interval.count());
+        SendMessageW(slider_, TBM_SETPAGESIZE, 0, 1);
+        estimate_ = control(L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
         start_ = control(L"BUTTON", L"开始录制 / Start recording", BS_PUSHBUTTON | WS_TABSTOP, Start);
         stop_ = control(L"BUTTON", L"停止 / Stop", BS_PUSHBUTTON | WS_TABSTOP, Stop);
         open_ = control(L"BUTTON", L"打开保存位置 / Open folder", BS_PUSHBUTTON | WS_TABSTOP, OpenFolder);
@@ -160,7 +191,7 @@ private:
         if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi_))
             next = CreateFontIndirectW(&metrics.lfMessageFont);
         if (next) {
-            for (auto child : {folder_label_, path_, browse_, start_, stop_, open_, status_})
+            for (auto child : {folder_label_, path_, browse_, folder_warning_, interval_label_, slider_, estimate_, start_, stop_, open_, status_})
                 SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
             if (font_) DeleteObject(font_);
             font_ = next;
@@ -181,10 +212,14 @@ private:
         place(folder_label_, 20, 20, width - 40, 24);
         place(path_, 20, 50, width - 179, 32);
         place(browse_, width - 149, 50, 129, 32);
-        place(start_, 20, 100, 187, 35);
-        place(stop_, 217, 100, 110, 35);
-        place(open_, width - 215, 100, 195, 35);
-        place(status_, 20, 155, width - 40, std::max(115, MulDiv(client.bottom, 96, dpi_) - 170));
+        place(folder_warning_, 20, 88, width - 40, 36);
+        place(interval_label_, 20, 130, width - 40, 22);
+        place(slider_, 16, 155, width - 32, 36);
+        place(estimate_, 20, 194, width - 40, 36);
+        place(start_, 20, 235, 187, 35);
+        place(stop_, 217, 235, 110, 35);
+        place(open_, width - 215, 235, 195, 35);
+        place(status_, 20, 289, width - 40, std::max(115, MulDiv(client.bottom, 96, dpi_) - 304));
     }
 
     fs::path choose_folder() const {
@@ -212,11 +247,11 @@ private:
     bool consent() {
         if (settings_.consent) return true;
         const auto result = MessageBoxW(window_,
-            L"录制器只保存游戏客户区的原始截图和录制元数据。截图可能显示昵称、UID 等账号信息，"
-            L"不会遮挡。数据包保存在本机，由你决定是否分享。是否同意并开始录制？\n\n"
-            L"The recorder saves raw screenshots of the game client area and recording metadata. Screenshots "
-            L"may show account details such as your nickname and UID, and are saved as captured. "
-            L"Packages stay on this computer until you share them. Do you agree to start recording?",
+            L"录制器只保存游戏客户区的 JPEG 截图和录制元数据。截图可能显示昵称、UID 等账号信息，"
+            L"不会遮挡。数据包写入你选择的文件夹。若文件夹启用了云同步，数据包也会同步。是否同意并开始录制？\n\n"
+            L"The recorder saves JPEG screenshots of the game client area and recording metadata. Screenshots "
+            L"may show account details such as your nickname and UID. Packages are written to the folder you "
+            L"choose and may sync if cloud sync is enabled. Do you agree to start recording?",
             L"录制同意说明 / Recording consent", MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION);
         if (result != IDYES) return false;
         settings_.consent = true;
@@ -241,12 +276,67 @@ private:
                 try { settings_.save(); }
                 catch (...) { settings_.output = std::move(previous); throw; }
                 SetWindowTextW(path_, settings_.output.c_str());
+                update_folder_warning();
                 recorder_.recover(settings_.output);
             }
         } else if (!is_active(state) && id == Start && consent()) {
-            recorder_.start(settings_.output);
+            recorder_.start(settings_.output, settings_.interval);
         }
         refresh();
+    }
+
+    void update_folder_warning() const {
+        const fs::path roots[] = {environment_path(L"OneDrive"), environment_path(L"OneDriveConsumer"),
+                                 environment_path(L"OneDriveCommercial")};
+        ShowWindow(folder_warning_, is_onedrive_path(settings_.output, roots) ? SW_SHOW : SW_HIDE);
+    }
+
+    void change_interval() {
+        if (closing_ || is_active(recorder_.snapshot().state)) return;
+        const auto interval = std::chrono::seconds{SendMessageW(slider_, TBM_GETPOS, 0, 0)};
+        if (interval == settings_.interval) return;
+        const auto previous = std::exchange(settings_.interval, interval);
+        try { settings_.save(); }
+        catch (...) {
+            settings_.interval = previous;
+            SendMessageW(slider_, TBM_SETPOS, TRUE, previous.count());
+            throw;
+        }
+        refresh();
+    }
+
+    void refresh_estimate(const RecorderStatus& status, bool active) {
+        using Clock = std::chrono::steady_clock;
+        const auto now = Clock::now();
+        if (!active && now >= next_idle_search_) {
+            next_idle_search_ = now + std::chrono::seconds{1};
+            const auto found = find_game_window();
+            idle_client_size_.reset();
+            if (found.window)
+                idle_client_size_ = std::pair{found.window->client_width, found.window->client_height};
+        }
+        const auto& detected_size = active ? status.client_size : idle_client_size_;
+        const auto [width, height] = detected_size.value_or(std::pair{1920, 1080});
+        const bool measured = active && status.frames > 0;
+        const auto per_minute = measured
+            ? estimate_bytes_per_minute(1, 1, settings_.interval, static_cast<double>(status.bytes) / status.frames)
+            : estimate_bytes_per_minute(width, height, settings_.interval, initial_bytes_per_pixel);
+        const auto for_minutes = [per_minute](std::uint64_t minutes) {
+            return wide(format_bytes(std::min(per_minute, std::numeric_limits<std::uint64_t>::max() / minutes) * minutes));
+        };
+        auto text = L"预计 / Estimate: 约 " + for_minutes(1) + L"/分钟 · " + for_minutes(10) +
+                    L"/10 分钟 · " + for_minutes(30) + L"/30 分钟一局";
+        if (!measured && !detected_size) text += L"（按 1920×1080 估算）";
+        if (text != previous_estimate_) {
+            SetWindowTextW(estimate_, text.c_str());
+            previous_estimate_ = std::move(text);
+        }
+
+        if (displayed_interval_ != settings_.interval) {
+            const auto label = L"截图间隔 / Interval: " + std::to_wstring(settings_.interval.count()) + L" 秒";
+            SetWindowTextW(interval_label_, label.c_str());
+            displayed_interval_ = settings_.interval;
+        }
     }
 
     void refresh() {
@@ -260,6 +350,8 @@ private:
         EnableWindow(start_, !active && !closing_);
         EnableWindow(stop_, active && !closing_ && status.state != RecorderState::Packaging);
         EnableWindow(open_, !closing_);
+        EnableWindow(slider_, !active && !closing_);
+        refresh_estimate(status, active);
         std::wstring text;
         switch (status.state) {
         case RecorderState::Idle: text = L"就绪 / Ready"; break;
@@ -298,10 +390,13 @@ private:
         case WM_CREATE: create_controls(); return 0;
         case WM_TIMER: refresh(); return 0;
         case WM_COMMAND: if (HIWORD(wparam) == BN_CLICKED) command(LOWORD(wparam)); return 0;
+        case WM_HSCROLL:
+            if (reinterpret_cast<HWND>(lparam) == slider_) change_interval();
+            return 0;
         case WM_SIZE: layout(); return 0;
         case WM_GETMINMAXINFO: {
             auto& limits = *reinterpret_cast<MINMAXINFO*>(lparam);
-            limits.ptMinTrackSize = {px(620), px(350)};
+            limits.ptMinTrackSize = {px(620), px(460)};
             return 0;
         }
         case WM_DPICHANGED: {
@@ -319,11 +414,15 @@ private:
 
     Settings settings_;
     Recorder recorder_;
-    HWND window_{}, folder_label_{}, path_{}, browse_{}, start_{}, stop_{}, open_{}, status_{};
+    HWND window_{}, folder_label_{}, path_{}, browse_{}, folder_warning_{};
+    HWND interval_label_{}, slider_{}, estimate_{}, start_{}, stop_{}, open_{}, status_{};
     HFONT font_{};
     UINT dpi_ = 96;
     bool closing_ = false;
-    std::wstring previous_text_;
+    std::wstring previous_text_, previous_estimate_;
+    std::chrono::seconds displayed_interval_{};
+    std::chrono::steady_clock::time_point next_idle_search_{};
+    std::optional<std::pair<int, int>> idle_client_size_;
 };
 }
 
@@ -337,8 +436,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int command) {
             return 0;
         }
         ComApartment apartment;
-        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
-        InitCommonControlsEx(&controls);
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
+        if (!InitCommonControlsEx(&controls)) throw Error("gui", "Cannot initialize common controls.");
         MainWindow window;
         if (!window.create(instance, command)) throw Error("gui", "Cannot create the recorder window.");
         MSG message{};

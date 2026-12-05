@@ -44,6 +44,8 @@ std::string frame_json(std::uint32_t index, const Frame& frame, const GameWindow
 
 struct Manifest {
     std::string id, started, version = ARKOCR_VERSION, os = os_version(), exe, title, window_class;
+    std::chrono::seconds interval = default_capture_interval;
+    bool legacy_png = false;
     std::uint32_t count{};
     std::map<Size, std::uint32_t> sizes;
 
@@ -53,11 +55,15 @@ struct Manifest {
     }
 
     std::string json(bool recovered) const {
-        std::string result = "{\"schema\":\"arkocr-package/1\",\"package_id\":" + quote_json(id) +
+        const auto schema = legacy_png ? "arkocr-package/1" : "arkocr-package/2";
+        const auto format = legacy_png ? "PNG RGB8" : "jpeg_q95_444";
+        const auto interval_ms = std::chrono::duration_cast<std::chrono::milliseconds>(interval);
+        std::string result = "{\"schema\":" + quote_json(schema) + ",\"package_id\":" + quote_json(id) +
             ",\"recorder_version\":" + quote_json(version) + ",\"started_at_utc\":" + quote_json(started) +
             ",\"finished_at_utc\":" + quote_json(utc_now()) + ",\"recovered\":" + (recovered ? "true" : "false") +
             ",\"frame_count\":" + std::to_string(count) +
-            ",\"capture\":{\"interval_ms\":1000,\"dedupe\":\"exact\",\"format\":\"PNG RGB8\",\"region\":\"client\",\"cursor\":false}" +
+            ",\"capture\":{\"interval_ms\":" + std::to_string(interval_ms.count()) +
+            ",\"dedupe\":\"exact\",\"format\":" + quote_json(format) + ",\"region\":\"client\",\"cursor\":false}" +
             ",\"os_version\":" + quote_json(os) +
             ",\"game\":{\"exe_name\":" + quote_json(exe) + ",\"title\":" + quote_json(title) +
             ",\"class_name\":" + quote_json(window_class) + "},\"client_sizes\":[";
@@ -78,7 +84,7 @@ struct Manifest {
             fields += *field;
             fields.push_back('\0');
         }
-        return fields;
+        return fields + std::to_string(interval.count());
     }
 
     void restore(std::string_view fields) {
@@ -90,8 +96,17 @@ struct Manifest {
             fields.remove_prefix(end + 1);
             try { (void)wide(value); } catch (const Error&) { return; }
         }
-        if (!fields.empty() || !is_arknights_window(values[4], values[5]) ||
+        if (!is_arknights_window(values[4], values[5]) ||
             values[3].find_first_of("/\\:") != std::string::npos) return;
+        if (!legacy_png && !fields.empty()) {
+            int seconds{};
+            const auto end = fields.data() + fields.size();
+            const auto result = std::from_chars(fields.data(), end, seconds);
+            const auto recovered_interval = std::chrono::seconds{seconds};
+            if (result.ec == std::errc{} && result.ptr == end &&
+                recovered_interval >= min_capture_interval && recovered_interval <= max_capture_interval)
+                interval = recovered_interval;
+        }
         started = std::move(values[0]);
         version = std::move(values[1]);
         os = std::move(values[2]);
@@ -165,9 +180,11 @@ std::string new_package_id() {
 }
 
 struct PackageWriter::Impl {
-    Impl(fs::path path, std::string id) : partial(std::move(path)), zip(std::make_unique<StoredZipWriter>(partial)) {
+    Impl(fs::path path, std::string id, std::chrono::seconds interval)
+        : partial(std::move(path)), zip(std::make_unique<StoredZipWriter>(partial)) {
         manifest.id = std::move(id);
         manifest.started = utc_now();
+        manifest.interval = interval;
     }
 
     fs::path partial;
@@ -180,14 +197,16 @@ PackageWriter::PackageWriter(std::unique_ptr<Impl> impl) : impl_(std::move(impl)
 PackageWriter::~PackageWriter() = default;
 PackageWriter::PackageWriter(PackageWriter&&) noexcept = default;
 
-PackageWriter PackageWriter::create(const fs::path& output_dir) {
+PackageWriter PackageWriter::create(const fs::path& output_dir, std::chrono::seconds interval) {
+    if (interval < min_capture_interval || interval > max_capture_interval)
+        throw Error("capture_interval", "Capture interval must be between 1 and 10 seconds.");
     fs::create_directories(output_dir);
     for (int attempt = 0; attempt < 10; ++attempt) {
         auto id = new_package_id();
         auto partial = output_dir / wide(id + ".zip.partial");
         if (fs::exists(final_path(partial))) continue;
         try {
-            return PackageWriter(std::make_unique<Impl>(std::move(partial), std::move(id)));
+            return PackageWriter(std::make_unique<Impl>(std::move(partial), std::move(id), interval));
         } catch (const Error& error) {
             if (error.code != "zip_exists") throw;
         }
@@ -206,7 +225,7 @@ void PackageWriter::add_frame(const Frame& frame, const GameWindow& game) {
         frame.rgb == package.previous.rgb) return;
     if (manifest.count >= max_frames) throw Error("frame_limit", "The package reached its frame limit.");
 
-    auto png = encode_png(frame);
+    const auto jpeg = encode_jpeg(frame);
     const auto index = manifest.count + 1;
     const auto base = frame_name(manifest.id, index);
     std::string recovery;
@@ -217,7 +236,7 @@ void PackageWriter::add_frame(const Frame& frame, const GameWindow& game) {
         recovery = manifest.recovery_fields();
     }
     const auto metadata = frame_json(index, frame, game);
-    package.zip->add(base + ".png", png, recovery);
+    package.zip->add(base + ".jpg", jpeg, recovery);
     package.zip->add(base + ".json", metadata);
     package.zip->flush();
     manifest.count_frame({frame.width, frame.height});
@@ -253,18 +272,26 @@ fs::path recover_partial(const fs::path& partial) {
         while (manifest.count < max_frames) {
             const auto index = manifest.count + 1;
             const auto base = frame_name(manifest.id, index);
-            auto png = zip.read_local(end, file_size);
-            if (!png || png->entry.name != base + ".png") break;
-            // Recover session identity even if the first PNG's metadata was interrupted.
-            if (index == 1) manifest.restore(png->recovery);
-            auto json = zip.read_local(png->end, file_size);
+            auto image = zip.read_local(end, file_size);
+            if (!image) break;
+            const bool png = image->entry.name == base + ".png";
+            if (!png && image->entry.name != base + ".jpg") break;
+            // The first image header records the session even if the frame JSON was interrupted.
+            if (index == 1) {
+                manifest.legacy_png = png;
+                if (png) manifest.interval = std::chrono::seconds{1};
+                manifest.restore(image->recovery);
+            } else if (png != manifest.legacy_png) {
+                break;
+            }
+            auto json = zip.read_local(image->end, file_size);
             if (!json || json->entry.name != base + ".json" ||
-                !zip.valid_crc(*json) || !zip.valid_crc(*png)) break;
+                !zip.valid_crc(*json) || !zip.valid_crc(*image)) break;
             const auto size = read_frame_size(zip.read_text(*json), index);
             if (!size) break;
             end = json->end;
             manifest.count_frame(*size);
-            entries.push_back(std::move(png->entry));
+            entries.push_back(std::move(image->entry));
             entries.push_back(std::move(json->entry));
         }
         zip.resume(std::move(entries), end);
