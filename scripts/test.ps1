@@ -3,6 +3,8 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+$currentVersion = [regex]::Match((Get-Content -LiteralPath (Join-Path $repo 'include\version.h') -Raw), '(?m)^#define ARKOCR_VERSION "([^"]+)"').Groups[1].Value
+if (-not $currentVersion) { throw 'Cannot read ARKOCR_VERSION from include\version.h.' }
 $fixtures = Join-Path $repo ('build\test-output\' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixtures | Out-Null
 & (Join-Path $repo 'build\x64\Release\ArknightsOcrRecorderTests.exe') $fixtures
@@ -110,7 +112,7 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$Inte
     $manifest = $metadata['manifest.json']
     Require ($manifest.schema -ceq $schema -and $manifest.package_id -ceq $id) "Invalid manifest identity for $Name."
     Require ($manifest.recovered -eq $Recovered -and $manifest.frame_count -eq $Frames) "Invalid manifest result for $Name."
-    $version = if ($Legacy) { '0.1.0' } else { '0.2.0' }
+    $version = if ($Legacy) { '0.1.0' } else { $currentVersion }
     Require ($manifest.recorder_version -ceq $version) "Unexpected recorder version for $Name."
     Require ($manifest.capture.interval_ms -eq $IntervalMs -and $manifest.capture.format -ceq $format -and
              $manifest.capture.dedupe -ceq 'exact' -and $manifest.capture.region -ceq 'client' -and
