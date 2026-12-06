@@ -19,6 +19,13 @@ constexpr double initial_bytes_per_pixel = 0.37;
 
 enum Control : int { Browse = 101, Start, Stop, OpenFolder, Interval };
 
+// 1024-based, matching format_bytes in the size estimate.
+std::wstring megabytes(std::uint64_t bytes) {
+    wchar_t text[32]{};
+    swprintf_s(text, L"%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    return text;
+}
+
 struct ComApartment {
     ComApartment() {
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)))
@@ -368,7 +375,7 @@ private:
         if (first_stats(status)) {
             text += L"\r\n已保存 / Saved " + std::to_wstring(status.frames) +
                     L"    重复 / Duplicates " + std::to_wstring(status.duplicates) +
-                    L"    字节 / Bytes " + std::to_wstring(status.bytes);
+                    L"    大小 / Size " + megabytes(status.bytes);
         }
         if (status.client_size) {
             text += L"\r\n客户区 / Client area " + std::to_wstring(status.client_size->first) +
