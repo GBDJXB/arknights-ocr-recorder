@@ -163,10 +163,8 @@ void Recorder::run(const fs::path& output_dir, std::optional<Session> session) {
                 } else if (capture_due) {
                     next_capture = capture_time + interval;
                     auto read = stream->latest();
-                    if (read.window_changed) {
-                        package.note_gap(GapCause::WindowChanged);
-                    } else if (!read.frame) {
-                        package.note_gap(GapCause::NoNewFrame);
+                    if (!read.frame) {
+                        package.note_gap(read.miss);
                     } else {
                         const auto after = find_game_window();
                         if (after.window && same_window(game, *after.window) && !stream->size_changed()) {

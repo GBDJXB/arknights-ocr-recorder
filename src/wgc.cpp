@@ -203,20 +203,20 @@ CaptureRead WgcStream::latest() {
         {
             std::lock_guard lock(impl_->inbox->mutex);
             if (impl_->inbox->error) std::rethrow_exception(impl_->inbox->error);
-            if (impl_->inbox->closed) return {};
+            if (impl_->inbox->closed) return {.miss = GapCause::WindowUnavailable};
             std::swap(frame, impl_->inbox->latest);
         }
         if (!frame) return {};
         const auto crop = client_crop(impl_->hwnd);
-        if (crop != impl_->initial_crop) return {.window_changed = true};
+        if (crop != impl_->initial_crop) return {.miss = GapCause::WindowChanged};
         const auto content = frame.ContentSize();
         if (content.Width != impl_->size.Width || content.Height != impl_->size.Height ||
             content.Width != crop->frame_width || content.Height != crop->frame_height) {
-            return {.window_changed = true};
+            return {.miss = GapCause::WindowChanged};
         }
         const auto time = utc_now();
         auto result = impl_->read_frame(frame, *crop);
-        if (client_crop(impl_->hwnd) != crop) return {.window_changed = true};
+        if (client_crop(impl_->hwnd) != crop) return {.miss = GapCause::WindowChanged};
         result.captured_at_utc = time;
         return {std::move(result)};
     } catch (const winrt::hresult_error& error) {

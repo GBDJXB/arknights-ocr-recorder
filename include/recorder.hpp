@@ -47,9 +47,12 @@ struct Frame {
     std::string captured_at_utc;
 };
 
+enum class GapCause { NoNewFrame, WindowUnavailable, WindowChanged };
+
+// Without a frame, miss says why; with a frame it is unused.
 struct CaptureRead {
     std::optional<Frame> frame;
-    bool window_changed = false;
+    GapCause miss = GapCause::NoNewFrame;
 };
 
 class WgcStream {
@@ -77,8 +80,6 @@ struct PlayerSettings {
     HudSkin hud_skin = HudSkin::Default;
     std::string confirmed_at_utc;
 };
-
-enum class GapCause { NoNewFrame, WindowUnavailable, WindowChanged };
 
 class PackageWriter {
 public:
