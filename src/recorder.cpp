@@ -50,9 +50,11 @@ void Recorder::publish(const RecorderStatus& status) {
 }
 
 void Recorder::recover(const fs::path& output_dir) { launch(output_dir, std::nullopt); }
-void Recorder::start(const fs::path& output_dir, std::chrono::seconds interval) { launch(output_dir, interval); }
+void Recorder::start(const fs::path& output_dir, std::chrono::seconds interval, PlayerSettings player_settings) {
+    launch(output_dir, Session{interval, std::move(player_settings)});
+}
 
-void Recorder::launch(const fs::path& output_dir, std::optional<std::chrono::seconds> interval) {
+void Recorder::launch(const fs::path& output_dir, std::optional<Session> session) {
     const auto state = snapshot().state;
     if (state == RecorderState::WaitingForGame || state == RecorderState::Recording ||
         state == RecorderState::Packaging) return;
@@ -62,11 +64,11 @@ void Recorder::launch(const fs::path& output_dir, std::optional<std::chrono::sec
         std::lock_guard lock(mutex_);
         stop_requested_ = false;
         status_ = {};
-        status_.state = interval ? RecorderState::WaitingForGame : RecorderState::Packaging;
-        if (!interval) status_.message = "正在检查未完成的数据包… / Checking for unfinished packages…";
+        status_.state = session ? RecorderState::WaitingForGame : RecorderState::Packaging;
+        if (!session) status_.message = "正在检查未完成的数据包… / Checking for unfinished packages…";
     }
     try {
-        worker_ = std::thread(&Recorder::run, this, output_dir, interval);
+        worker_ = std::thread(&Recorder::run, this, output_dir, std::move(session));
     } catch (const std::exception& error) {
         RecorderStatus failed;
         failed.state = RecorderState::Failed;
@@ -75,7 +77,7 @@ void Recorder::launch(const fs::path& output_dir, std::optional<std::chrono::sec
     }
 }
 
-void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::seconds> interval) {
+void Recorder::run(const fs::path& output_dir, std::optional<Session> session) {
     RecorderStatus status;
     try {
         std::exception_ptr recovery_error;
@@ -96,7 +98,7 @@ void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::second
         }
         if (recovery_error) std::rethrow_exception(recovery_error);
         status.message.clear();
-        if (!interval) {
+        if (!session) {
             status.state = status.last_package.empty() ? RecorderState::Idle : RecorderState::Done;
             publish(status);
             return;
@@ -108,7 +110,8 @@ void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::second
             publish(status);
             return;
         }
-        auto package = PackageWriter::create(output_dir, *interval);
+        const auto interval = session->interval;
+        auto package = PackageWriter::create(output_dir, interval, session->player_settings);
         std::unique_ptr<WgcStream> stream;
         std::optional<GameWindow> target;
         std::string stop_reason;
@@ -126,7 +129,13 @@ void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::second
             }
 
             auto found = find_game_window();
+            const auto capture_time = Clock::now();
+            const bool capture_due = capture_time >= next_capture && !stopping();
             if (found.kind != WindowSearch::One) {
+                if (capture_due) {
+                    package.note_gap(GapCause::WindowUnavailable);
+                    next_capture = capture_time + interval;
+                }
                 stream.reset();
                 target.reset();
                 status.state = RecorderState::WaitingForGame;
@@ -143,6 +152,7 @@ void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::second
                 if (!stream) {
                     try {
                         stream = std::make_unique<WgcStream>(game);
+                        package.note_stream_created();
                         target = game;
                         next_capture = std::max(next_capture, next_window_check);
                     } catch (const Error&) {
@@ -150,17 +160,23 @@ void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::second
                         const auto after = find_game_window();
                         if (after.window && same_window(game, *after.window)) throw;
                     }
-                } else if (Clock::now() >= next_capture && !stopping()) {
-                    next_capture = Clock::now() + *interval;
-                    if (auto frame = stream->latest()) {
+                } else if (capture_due) {
+                    next_capture = capture_time + interval;
+                    auto read = stream->latest();
+                    if (read.window_changed) {
+                        package.note_gap(GapCause::WindowChanged);
+                    } else if (!read.frame) {
+                        package.note_gap(GapCause::NoNewFrame);
+                    } else {
                         const auto after = find_game_window();
                         if (after.window && same_window(game, *after.window) && !stream->size_changed()) {
                             if (stopping()) break;
-                            package.add_frame(*frame, *after.window);
-                            if (status.frames == package.frame_count()) ++status.duplicates;
+                            package.add_frame(*read.frame, *after.window);
+                            status.duplicates = package.duplicates();
                             status.frames = package.frame_count();
                             status.bytes = package.bytes();
                         } else {
+                            package.note_gap(GapCause::WindowChanged);
                             stream.reset();
                             status.state = RecorderState::WaitingForGame;
                             status.client_size.reset();
@@ -176,7 +192,8 @@ void Recorder::run(const fs::path& output_dir, std::optional<std::chrono::second
                 stop_reason = "已达到单包帧数上限。 / Package frame limit reached.";
                 break;
             }
-            const auto next_check = stream ? std::min(next_window_check, next_capture) : next_window_check;
+            const auto next_check = stream || found.kind != WindowSearch::One
+                ? std::min(next_window_check, next_capture) : next_window_check;
             std::unique_lock lock(mutex_);
             if (wake_.wait_until(lock, next_check, [this] { return stop_requested_; })) break;
         }

@@ -1,5 +1,6 @@
 
 #include "internal.hpp"
+#include "gui_resources.h"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -68,6 +69,12 @@ public:
             L"Recorder", L"IntervalSeconds", static_cast<INT>(default_capture_interval.count()), file_.c_str())};
         if (stored_interval >= min_capture_interval && stored_interval <= max_capture_interval)
             interval = stored_interval;
+        const auto stored_scale = GetPrivateProfileIntW(L"Recorder", L"UiScale", default_ui_scale, file_.c_str());
+        if (stored_scale >= min_ui_scale && stored_scale <= max_ui_scale)
+            player.ui_scale = static_cast<int>(stored_scale);
+        const auto stored_skin = GetPrivateProfileIntW(L"Recorder", L"HudSkin",
+            static_cast<int>(HudSkin::Default), file_.c_str());
+        if (stored_skin == static_cast<UINT>(HudSkin::Other)) player.hud_skin = HudSkin::Other;
     }
 
     void save() const {
@@ -82,15 +89,20 @@ public:
             }
         }
         const auto seconds = std::to_wstring(interval.count());
+        const auto scale = std::to_wstring(player.ui_scale);
+        const auto skin = std::to_wstring(static_cast<int>(player.hud_skin));
         if (!WritePrivateProfileStringW(L"Recorder", L"OutputFolder", output.c_str(), file_.c_str()) ||
             !WritePrivateProfileStringW(L"Recorder", L"Consent", consent ? L"1" : L"0", file_.c_str()) ||
-            !WritePrivateProfileStringW(L"Recorder", L"IntervalSeconds", seconds.c_str(), file_.c_str())) {
+            !WritePrivateProfileStringW(L"Recorder", L"IntervalSeconds", seconds.c_str(), file_.c_str()) ||
+            !WritePrivateProfileStringW(L"Recorder", L"UiScale", scale.c_str(), file_.c_str()) ||
+            !WritePrivateProfileStringW(L"Recorder", L"HudSkin", skin.c_str(), file_.c_str())) {
             throw Error("settings", "Cannot save settings.ini.");
         }
     }
 
     fs::path output;
     bool consent = false;
+    PlayerSettings player;
     std::chrono::seconds interval = default_capture_interval;
 private:
     fs::path file_;
@@ -109,6 +121,86 @@ void show_error(HWND window, const std::exception& error) {
 bool is_active(RecorderState state) {
     return state == RecorderState::WaitingForGame || state == RecorderState::Recording ||
            state == RecorderState::Packaging;
+}
+
+int read_ui_scale(HWND dialog) {
+    wchar_t value[5]{};
+    const auto length = GetDlgItemTextW(dialog, IDC_UI_SCALE, value, _countof(value));
+    if (!length || length > 3) return 0;
+    int scale = 0;
+    for (UINT i = 0; i < length; ++i) {
+        if (value[i] < L'0' || value[i] > L'9') return 0;
+        scale = 10 * scale + (value[i] - L'0');
+    }
+    return scale >= min_ui_scale && scale <= max_ui_scale ? scale : 0;
+}
+
+HudSkin selected_skin(HWND dialog) {
+    return IsDlgButtonChecked(dialog, IDC_SKIN_DEFAULT) == BST_CHECKED ? HudSkin::Default : HudSkin::Other;
+}
+
+void update_settings_warning(HWND dialog) {
+    const auto scale = read_ui_scale(dialog);
+    const wchar_t* warning = L"";
+    if (!scale) {
+        warning = L"请输入 1–200 的整数。 / Enter a whole number from 1 to 200.";
+    } else if (scale != default_ui_scale || selected_skin(dialog) != HudSkin::Default) {
+        warning = L"当前设置会显著降低数据对 OCR 的可用性，请调整游戏设置。\n"
+                  L"These settings make the data much less useful for OCR. Please change them in the game.";
+    }
+    SetDlgItemTextW(dialog, IDC_SETTINGS_WARNING, warning);
+    EnableWindow(GetDlgItem(dialog, IDOK), scale != 0);
+}
+
+INT_PTR CALLBACK player_settings_dialog(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto* settings = reinterpret_cast<PlayerSettings*>(lparam);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(settings));
+        SetWindowTextW(dialog, L"确认游戏设置 / Confirm game settings");
+        SetDlgItemTextW(dialog, IDC_SETTINGS_INTRO,
+            L"OCR 需要「设置 → UI缩放」为 100，并使用默认 HUD 皮肤（不使用皮肤模组）。"
+            L"卫戍协议的默认 HUD 在右上角显示醒目的绿色倒计时。录制器无法自动核验。\n"
+            L"OCR needs Settings → UI scale set to 100 and the default HUD skin (no mod). "
+            L"The default Stronghold Protocol HUD has a large green countdown at the top right. "
+            L"The recorder cannot verify these settings.");
+        SetDlgItemTextW(dialog, IDC_SCALE_LABEL, L"游戏内 UI缩放 / In-game UI scale");
+        SetDlgItemTextW(dialog, IDC_SKIN_LABEL, L"HUD 皮肤 / HUD skin");
+        SetDlgItemTextW(dialog, IDC_SKIN_DEFAULT, L"默认皮肤 / Default");
+        SetDlgItemTextW(dialog, IDC_SKIN_OTHER, L"其他皮肤或模组 / Other skin or mod");
+        SetDlgItemTextW(dialog, IDOK, L"确认并开始 / Confirm and start");
+        SetDlgItemTextW(dialog, IDCANCEL, L"取消 / Cancel");
+        CheckRadioButton(dialog, IDC_SKIN_DEFAULT, IDC_SKIN_OTHER,
+            settings->hud_skin == HudSkin::Default ? IDC_SKIN_DEFAULT : IDC_SKIN_OTHER);
+        SetDlgItemInt(dialog, IDC_UI_SCALE, static_cast<UINT>(settings->ui_scale), FALSE);
+        update_settings_warning(dialog);
+        return TRUE;
+    }
+    if (message == WM_CLOSE) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    const int id = LOWORD(wparam);
+    if (id == IDCANCEL) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (id == IDOK) {
+        const auto scale = read_ui_scale(dialog);
+        if (scale) {
+            auto* settings = reinterpret_cast<PlayerSettings*>(GetWindowLongPtrW(dialog, DWLP_USER));
+            settings->ui_scale = scale;
+            settings->hud_skin = selected_skin(dialog);
+            EndDialog(dialog, IDOK);
+        }
+        return TRUE;
+    }
+    if ((id == IDC_UI_SCALE && HIWORD(wparam) == EN_CHANGE) ||
+        ((id == IDC_SKIN_DEFAULT || id == IDC_SKIN_OTHER) && HIWORD(wparam) == BN_CLICKED)) {
+        update_settings_warning(dialog);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 class MainWindow {
@@ -267,6 +359,19 @@ private:
         return true;
     }
 
+    void start_recording() {
+        auto confirmed = settings_.player;
+        const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_PLAYER_SETTINGS),
+            window_, player_settings_dialog, reinterpret_cast<LPARAM>(&confirmed));
+        if (result == -1) throw Error("gui", "Cannot open the game settings dialog.");
+        if (result != IDOK) return;
+        confirmed.confirmed_at_utc = utc_now();
+        auto previous = std::exchange(settings_.player, confirmed);
+        try { settings_.save(); }
+        catch (...) { settings_.player = std::move(previous); throw; }
+        if (consent()) recorder_.start(settings_.output, settings_.interval, std::move(confirmed));
+    }
+
     void command(int id) {
         const auto state = recorder_.snapshot().state;
         if (closing_) return;
@@ -286,8 +391,8 @@ private:
                 update_folder_warning();
                 recorder_.recover(settings_.output);
             }
-        } else if (!is_active(state) && id == Start && consent()) {
-            recorder_.start(settings_.output, settings_.interval);
+        } else if (!is_active(state) && id == Start) {
+            start_recording();
         }
         refresh();
     }

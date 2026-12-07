@@ -197,28 +197,28 @@ bool WgcStream::size_changed() const {
     return client_crop(impl_->hwnd) != impl_->initial_crop;
 }
 
-std::optional<Frame> WgcStream::latest() {
+CaptureRead WgcStream::latest() {
     try {
         capture::Direct3D11CaptureFrame frame{nullptr};
         {
             std::lock_guard lock(impl_->inbox->mutex);
             if (impl_->inbox->error) std::rethrow_exception(impl_->inbox->error);
-            if (impl_->inbox->closed) return std::nullopt;
+            if (impl_->inbox->closed) return {};
             std::swap(frame, impl_->inbox->latest);
         }
-        if (!frame) return std::nullopt;
+        if (!frame) return {};
         const auto crop = client_crop(impl_->hwnd);
-        if (crop != impl_->initial_crop) return std::nullopt;
+        if (crop != impl_->initial_crop) return {.window_changed = true};
         const auto content = frame.ContentSize();
         if (content.Width != impl_->size.Width || content.Height != impl_->size.Height ||
             content.Width != crop->frame_width || content.Height != crop->frame_height) {
-            return std::nullopt;
+            return {.window_changed = true};
         }
         const auto time = utc_now();
         auto result = impl_->read_frame(frame, *crop);
-        if (client_crop(impl_->hwnd) != crop) return std::nullopt;
+        if (client_crop(impl_->hwnd) != crop) return {.window_changed = true};
         result.captured_at_utc = time;
-        return result;
+        return {std::move(result)};
     } catch (const winrt::hresult_error& error) {
         throw_hresult("Read Windows Graphics Capture frame", error.code());
     }

@@ -36,4 +36,23 @@ struct ClientCrop {
 };
 
 std::optional<ClientCrop> client_crop(HWND hwnd);
+
+struct GapCounters {
+    std::uint64_t duplicate{}, no_new_frame{}, window_unavailable{}, window_changed{}, stream_restarts{};
+    bool operator==(const GapCounters&) const = default;
+};
+
+class GapTracker {
+public:
+    void note(GapCause);
+    void note_duplicate() { ++since_previous_.duplicate; }
+    void note_stream_created();
+    void kept_frame();
+    const GapCounters& since_previous() const { return since_previous_; }
+    GapCounters totals() const;
+
+private:
+    GapCounters saved_, since_previous_;
+    bool stream_created_ = false;
+};
 }

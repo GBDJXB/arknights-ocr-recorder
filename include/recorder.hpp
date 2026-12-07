@@ -47,11 +47,16 @@ struct Frame {
     std::string captured_at_utc;
 };
 
+struct CaptureRead {
+    std::optional<Frame> frame;
+    bool window_changed = false;
+};
+
 class WgcStream {
 public:
     explicit WgcStream(const GameWindow&);
     ~WgcStream();
-    std::optional<Frame> latest();
+    CaptureRead latest();
     bool size_changed() const;
 
 private:
@@ -62,13 +67,29 @@ private:
 std::string new_package_id(std::chrono::system_clock::time_point, std::span<const std::uint8_t, 6> random);
 std::string new_package_id();
 
+enum class HudSkin { Default, Other };
+inline constexpr int min_ui_scale = 1;
+inline constexpr int max_ui_scale = 200;
+inline constexpr int default_ui_scale = 100;
+
+struct PlayerSettings {
+    int ui_scale = default_ui_scale;
+    HudSkin hud_skin = HudSkin::Default;
+    std::string confirmed_at_utc;
+};
+
+enum class GapCause { NoNewFrame, WindowUnavailable, WindowChanged };
+
 class PackageWriter {
 public:
-    static PackageWriter create(const fs::path& output_dir, std::chrono::seconds interval);
+    static PackageWriter create(const fs::path& output_dir, std::chrono::seconds interval, const PlayerSettings&);
     ~PackageWriter();
     PackageWriter(PackageWriter&&) noexcept;
     void add_frame(const Frame&, const GameWindow&);
+    void note_gap(GapCause);
+    void note_stream_created();
     std::uint32_t frame_count() const;
+    std::uint64_t duplicates() const;
     std::uint64_t bytes() const;
     fs::path finish();
 
@@ -83,8 +104,8 @@ fs::path recover_partial(const fs::path& partial);
 enum class RecorderState { Idle, WaitingForGame, Recording, Packaging, Done, Failed };
 struct RecorderStatus {
     RecorderState state = RecorderState::Idle;
-    std::uint32_t frames{}, duplicates{};
-    std::uint64_t bytes{};
+    std::uint32_t frames{};
+    std::uint64_t duplicates{}, bytes{};
     std::optional<std::pair<int, int>> client_size;
     std::string message;
     fs::path last_package;
@@ -94,14 +115,19 @@ class Recorder {
 public:
     ~Recorder();
     void recover(const fs::path& output_dir);
-    void start(const fs::path& output_dir, std::chrono::seconds interval);
+    void start(const fs::path& output_dir, std::chrono::seconds interval, PlayerSettings);
     void request_stop();
     RecorderStatus snapshot() const;
 
 private:
-    void run(const fs::path& output_dir, std::optional<std::chrono::seconds> interval);
+    struct Session {
+        std::chrono::seconds interval;
+        PlayerSettings player_settings;
+    };
+
+    void run(const fs::path& output_dir, std::optional<Session> session);
     void publish(const RecorderStatus&);
-    void launch(const fs::path&, std::optional<std::chrono::seconds> interval);
+    void launch(const fs::path&, std::optional<Session> session);
 
     mutable std::mutex mutex_;
     std::condition_variable wake_;

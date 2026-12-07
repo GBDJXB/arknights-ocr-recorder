@@ -161,6 +161,8 @@ GameWindow window(const Frame& image) {
             image.width + 16, image.height + 39, 144};
 }
 
+constexpr auto legacy_frame_metadata = R"({"index":1,"captured_at_utc":"2026-12-04T10:15:00.000Z","source_time_100ns":"5001","client":{"width":3,"height":2},"window":{"width":19,"height":41},"dpi":144})";
+
 void test_legacy_recovery(const fs::path& directory) {
     // A 3 x 2 RGB8 red image, with the v0.1.0 local ZIP recovery field and frame JSON.
     constexpr std::uint8_t red_png[] = {
@@ -174,14 +176,13 @@ void test_legacy_recovery(const fs::path& directory) {
     };
     constexpr char recovery[] = "2026-12-04T10:15:00.000Z\0" "0.1.0\0" "10.0.26100\0"
                                 "Arknights.exe\0" "明日方舟\0" "UnityWndClass\0";
-    constexpr auto metadata = R"({"index":1,"captured_at_utc":"2026-12-04T10:15:00.000Z","source_time_100ns":"5001","client":{"width":3,"height":2},"window":{"width":19,"height":41},"dpi":144})";
     const auto id = new_package_id();
     fs::create_directories(directory);
     const auto partial = directory / wide(id + ".zip.partial");
     {
         StoredZipWriter zip(partial);
         zip.add(id + "/frames/000001.png", red_png, std::string_view(recovery, sizeof(recovery) - 1));
-        zip.add(id + "/frames/000001.json", metadata);
+        zip.add(id + "/frames/000001.json", legacy_frame_metadata);
         zip.flush();
     }
     const auto recovered = recover_partial(partial);
@@ -189,11 +190,61 @@ void test_legacy_recovery(const fs::path& directory) {
     std::cout << "PASS legacy PNG partial recovery\n";
 }
 
+void test_jpeg_recovery_without_settings(const fs::path& root) {
+    const auto image = encode_jpeg(frame(3, 2, {255, 0, 0}, 5001));
+    constexpr char v2[] = "2026-12-04T10:15:00.000Z\0" "0.2.1\0" "10.0.26100\0"
+                          "Arknights.exe\0" "明日方舟\0" "UnityWndClass\0" "6";
+    constexpr char v3[] = "2026-12-04T10:15:00.000Z\0" "0.3.0\0" "10.0.26100\0"
+                          "Arknights.exe\0" "明日方舟\0" "UnityWndClass\0" "6\0" "3\0";
+    auto v3_metadata = std::string(legacy_frame_metadata);
+    v3_metadata.pop_back();
+    v3_metadata += R"(,"since_previous":{"duplicate":0,"no_new_frame":0,"window_unavailable":2,"window_changed":0,"stream_restarts":0}})";
+    const auto recover = [&](const wchar_t* name, std::string_view session, std::string_view metadata) {
+        const auto directory = root / name;
+        fs::create_directories(directory);
+        const auto id = new_package_id();
+        const auto partial = directory / wide(id + ".zip.partial");
+        {
+            StoredZipWriter zip(partial);
+            zip.add(id + "/frames/000001.jpg", image, session);
+            zip.add(id + "/frames/000001.json", metadata);
+            zip.flush();
+        }
+        require(fs::exists(recover_partial(partial)) && !fs::exists(partial), "JPEG fixture did not recover");
+    };
+    recover(L"legacy-jpeg", std::string_view(v2, sizeof(v2) - 1), legacy_frame_metadata);
+    recover(L"missing-settings", std::string_view(v3, sizeof(v3) - 1), v3_metadata);
+    std::cout << "PASS v2 JPEG and v3 session without player settings recovery\n";
+}
+
+void test_gap_tracker() {
+    GapTracker tracker;
+    tracker.note(GapCause::WindowUnavailable);
+    tracker.note_stream_created();
+    tracker.note(GapCause::NoNewFrame);
+    require(tracker.since_previous() == GapCounters{0, 1, 1, 0, 0}, "Unexpected first-frame gaps");
+    tracker.kept_frame();
+    require(tracker.since_previous() == GapCounters{}, "Kept frame should clear pending gaps");
+    tracker.note_duplicate();
+    tracker.note(GapCause::WindowChanged);
+    tracker.note_stream_created();
+    tracker.note_stream_created();
+    require(tracker.since_previous() == GapCounters{1, 0, 0, 1, 2}, "Unexpected trailing gaps");
+    require(tracker.totals() == GapCounters{1, 1, 1, 1, 2}, "Unexpected recording gap totals");
+    std::cout << "PASS synthetic gap tracker\n";
+}
+
 void test_packages(const fs::path& root) {
     auto red = frame(3, 2, {255, 0, 0}, 5001);
     const auto blue = frame(3, 2, {0, 0, 255}, 5002);
     const auto black = frame(4, 2, {0, 0, 0}, 5003);
-    auto normal = PackageWriter::create(root / L"normal", 4s);
+    const PlayerSettings defaults{100, HudSkin::Default, "2026-12-04T10:14:58.123Z"};
+    const PlayerSettings other{90, HudSkin::Other, "2026-12-04T10:14:57.456Z"};
+    auto normal = PackageWriter::create(root / L"normal", 4s, defaults);
+    normal.note_gap(GapCause::WindowUnavailable);
+    normal.note_gap(GapCause::WindowUnavailable);
+    normal.note_stream_created();
+    normal.note_gap(GapCause::NoNewFrame);
     normal.add_frame(red, window(red));
     require(normal.frame_count() == 1, "First frame should be retained");
     const auto first_size = normal.bytes();
@@ -202,21 +253,39 @@ void test_packages(const fs::path& root) {
     normal.add_frame(red, window(red));
     require(normal.frame_count() == 1, "Identical RGB pixels with new timestamps should be dropped");
     require(normal.bytes() == first_size, "Duplicate should write no bytes");
+    require(normal.duplicates() == 1, "Duplicate should count before keeping another frame");
+    normal.note_gap(GapCause::NoNewFrame);
+    normal.note_gap(GapCause::NoNewFrame);
+    normal.note_gap(GapCause::WindowChanged);
+    normal.note_stream_created();
     normal.add_frame(blue, window(blue));
+    require(normal.duplicates() == 1, "Duplicate count should survive a kept frame");
     require(normal.frame_count() == 2, "Different RGB pixels should be retained");
     normal.add_frame(red, window(red));
     require(normal.frame_count() == 3, "Previously seen pixels should be retained after a different frame");
     normal.add_frame(black, window(black));
     require(normal.frame_count() == 4, "Black frame and resize should be retained");
+    normal.add_frame(black, window(black));
+    normal.note_gap(GapCause::WindowUnavailable);
+    normal.note_stream_created();
+    require(normal.duplicates() == 2, "Duplicate count should include the final gap");
     require(fs::exists(normal.finish()), "Normal ZIP was not published");
     std::cout << "PASS synthetic package and exact duplicate handling\n";
 
     const auto directory = root / L"recovered";
     {
-        auto interrupted = PackageWriter::create(directory, 7s);
+        auto interrupted = PackageWriter::create(directory, 7s, other);
+        interrupted.note_gap(GapCause::WindowUnavailable);
+        interrupted.note_stream_created();
         interrupted.add_frame(red, window(red));
+        interrupted.add_frame(red, window(red));
+        interrupted.note_gap(GapCause::NoNewFrame);
+        interrupted.note_gap(GapCause::WindowChanged);
+        interrupted.note_stream_created();
         interrupted.add_frame(blue, window(blue));
+        interrupted.note_gap(GapCause::WindowUnavailable);
         interrupted.add_frame(black, window(black));
+        interrupted.note_gap(GapCause::NoNewFrame);
     }
     const auto partial = fs::directory_iterator(directory)->path();
     fs::resize_file(partial, fs::file_size(partial) - 12);
@@ -229,10 +298,16 @@ void test_packages(const fs::path& root) {
     std::cout << "PASS JPEG partial recovery after truncating a part-written JSON entry\n";
 
     const auto empty_dir = root / L"empty";
-    { auto empty = PackageWriter::create(empty_dir, default_capture_interval); }
+    { auto empty = PackageWriter::create(empty_dir, default_capture_interval, defaults); }
     require(fs::exists(recover_partial(fs::directory_iterator(empty_dir)->path())), "Empty partial should recover");
     std::cout << "PASS empty partial recovery\n";
+    const auto empty_normal_dir = root / L"empty-normal";
+    auto empty_normal = PackageWriter::create(empty_normal_dir, default_capture_interval, defaults);
+    empty_normal.note_gap(GapCause::WindowUnavailable);
+    require(fs::exists(empty_normal.finish()), "Zero-frame normal package should be published");
+
     test_legacy_recovery(root / L"legacy");
+    test_jpeg_recovery_without_settings(root);
 }
 
 void calibrate(const fs::path& samples) {
@@ -268,6 +343,7 @@ int wmain(int argc, wchar_t** argv) {
             test_package_ids();
             test_estimate_and_paths();
             test_jpeg();
+            test_gap_tracker();
             test_packages(argv[1]);
         }
         if (samples) calibrate(samples.get());

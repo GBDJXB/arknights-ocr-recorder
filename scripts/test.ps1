@@ -18,9 +18,20 @@ function Require([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
-function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$IntervalMs, [switch]$Legacy) {
+function Check-Gaps($Actual, [int[]]$Expected, [string]$Context) {
+    $fields = 'duplicate', 'no_new_frame', 'window_unavailable', 'window_changed', 'stream_restarts'
+    Require ($null -ne $Actual -and @($Actual.PSObject.Properties).Count -eq $fields.Count) "Invalid gap object for $Context."
+    for ($j = 0; $j -lt $fields.Count; ++$j) {
+        $field = $fields[$j]
+        $value = $Actual.$field
+        Require (($value -is [int] -or $value -is [long]) -and $value -eq $Expected[$j]) "Unexpected $field for $Context."
+    }
+}
+
+function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$IntervalMs, [int]$SchemaVersion = 3) {
+    $Legacy = $SchemaVersion -eq 1
     $extension = if ($Legacy) { 'png' } else { 'jpg' }
-    $schema = if ($Legacy) { 'arkocr-package/1' } else { 'arkocr-package/2' }
+    $schema = "arkocr-package/$SchemaVersion"
     $format = if ($Legacy) { 'PNG RGB8' } else { 'jpeg_q95_444' }
     $tolerance = if ($Legacy) { 0 } else { 8 }
     $dir = Join-Path $fixtures $Name
@@ -112,13 +123,44 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$Inte
     $manifest = $metadata['manifest.json']
     Require ($manifest.schema -ceq $schema -and $manifest.package_id -ceq $id) "Invalid manifest identity for $Name."
     Require ($manifest.recovered -eq $Recovered -and $manifest.frame_count -eq $Frames) "Invalid manifest result for $Name."
-    $version = if ($Legacy) { '0.1.0' } else { $currentVersion }
+    $version = switch ($Name) {
+        'legacy' { '0.1.0' }
+        'legacy-jpeg' { '0.2.1' }
+        default { $currentVersion }
+    }
     Require ($manifest.recorder_version -ceq $version) "Unexpected recorder version for $Name."
     Require ($manifest.capture.interval_ms -eq $IntervalMs -and $manifest.capture.format -ceq $format -and
              $manifest.capture.dedupe -ceq 'exact' -and $manifest.capture.region -ceq 'client' -and
              $manifest.capture.cursor -eq $false) "Unexpected capture settings for $Name."
     # Match raw text: PowerShell 7 ConvertFrom-Json turns ISO-8601 strings into DateTime.
     Require ($raw['manifest.json'] -match ('"{0}"\s*:\s*"\d{{4}}-\d\d-\d\dT[^"]*Z"' -f 'started_at_utc') -and $raw['manifest.json'] -match ('"{0}"\s*:\s*"\d{{4}}-\d\d-\d\dT[^"]*Z"' -f 'finished_at_utc')) 'Expected UTC manifest timestamps.'
+    $manifestText = $raw['manifest.json']
+    if ($Name -in 'normal', 'recovered', 'empty-normal') {
+        $player = $manifest.player_settings
+        $scale = if ($Name -eq 'recovered') { 90 } else { 100 }
+        $skin = if ($Name -eq 'recovered') { 'other' } else { 'default' }
+        $confirmation = if ($Name -eq 'recovered') { '2026-12-04T10:14:57.456Z' } else { '2026-12-04T10:14:58.123Z' }
+        Require (($player.ui_scale -is [int] -or $player.ui_scale -is [long]) -and $player.ui_scale -eq $scale -and $player.hud_skin -ceq $skin) "Player settings differ for $Name."
+        Require ($manifestText -cmatch ('"confirmed_at_utc"\s*:\s*"' + [regex]::Escape($confirmation) + '"')) "Player confirmation timestamp differs for $Name."
+    } else {
+        Require ($null -eq $manifest.player_settings -and $manifestText -cmatch '"player_settings"\s*:\s*null') "Expected null player settings for $Name."
+    }
+
+    $totals = switch ($Name) {
+        'normal' { 2, 3, 3, 1, 2 }
+        'recovered' { 1, 1, 1, 1, 1 }
+        'missing-settings' { 0, 0, 2, 0, 0 }
+        'empty-normal' { 0, 0, 1, 0, 0 }
+        default { 0, 0, 0, 0, 0 }
+    }
+    Check-Gaps $manifest.gap_totals $totals "$Name gap_totals"
+    if ($Recovered) {
+        Require ($null -eq $manifest.after_last_frame -and $manifestText -cmatch '"after_last_frame"\s*:\s*null') "Expected unknown trailing gap for $Name."
+    } else {
+        $trailing = if ($Name -eq 'normal') { 1, 0, 1, 0, 1 } else { 0, 0, 1, 0, 0 }
+        Check-Gaps $manifest.after_last_frame $trailing "$Name after_last_frame"
+    }
+
     Require (@($manifest.client_sizes).Count -eq $(if ($Frames -eq 4) { 2 } elseif ($Frames) { 1 } else { 0 })) "Unexpected size groups for $Name."
     if ($Frames) {
         Require ($manifest.game.exe_name -ceq 'Arknights.exe' -and $manifest.game.class_name -ceq 'UnityWndClass' -and $manifest.game.title -ceq ([string][char]0x660e + [char]0x65e5 + [char]0x65b9 + [char]0x821f)) "Game identity differs for $Name."
@@ -129,6 +171,19 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$Inte
     }
     for ($i = 1; $i -le $Frames; ++$i) {
         $frame = $metadata[('{0:000000}.json' -f $i)]
+        if ($SchemaVersion -eq 3) {
+            $gaps = switch ("$Name/$i") {
+                'normal/1' { 0, 1, 2, 0, 0 }
+                'normal/2' { 1, 2, 0, 1, 1 }
+                'recovered/1' { 0, 0, 1, 0, 0 }
+                'recovered/2' { 1, 1, 0, 1, 1 }
+                'missing-settings/1' { 0, 0, 2, 0, 0 }
+                default { 0, 0, 0, 0, 0 }
+            }
+            Check-Gaps $frame.since_previous $gaps "$Name frame $i"
+        } else {
+            Require ($null -eq $frame.PSObject.Properties['since_previous']) "Legacy frame was modified for $Name."
+        }
         $width = if ($i -eq 4) { 4 } else { 3 }
         Require ($frame.index -eq $i -and $frame.source_time_100ns -is [string] -and $frame.source_time_100ns -match '^\d+$') "Invalid frame index or source timestamp for $Name."
         Require ($frame.client.width -eq $width -and $frame.client.height -eq 2 -and $frame.window.width -eq ($width + 16) -and $frame.window.height -eq 41 -and $frame.dpi -eq 144) "Invalid frame geometry for $Name."
@@ -139,6 +194,9 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$Inte
 
 Check-Fixture 'normal' 4 $false 4000
 Check-Fixture 'recovered' 2 $true 7000
-Check-Fixture 'empty' 0 $true 3000
-Check-Fixture 'legacy' 1 $true 1000 -Legacy
+Check-Fixture 'empty' 0 $true 3000 2
+Check-Fixture 'empty-normal' 0 $false 3000
+Check-Fixture 'legacy' 1 $true 1000 1
+Check-Fixture 'legacy-jpeg' 1 $true 6000 2
+Check-Fixture 'missing-settings' 1 $true 6000
 Write-Host "All offline tests passed. Fixtures: $fixtures"
