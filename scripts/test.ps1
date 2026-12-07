@@ -126,6 +126,7 @@ function Check-Fixture([string]$Name, [int]$Frames, [bool]$Recovered, [int]$Inte
     $version = switch ($Name) {
         'legacy' { '0.1.0' }
         'legacy-jpeg' { '0.2.1' }
+        'missing-settings' { '0.3.0' }
         default { $currentVersion }
     }
     Require ($manifest.recorder_version -ceq $version) "Unexpected recorder version for $Name."
