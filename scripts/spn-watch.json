@@ -1,0 +1,20 @@
+{
+  "remote": "GBDJXB/Stronghold-Protocol-Next",
+  "sibling": "Stronghold-Protocol-Next",
+  "ref": "refs/remotes/origin/main",
+  "baseline": "d9d072f3c0342bcbc18ee9f6025586742632de5a",
+  "paths": {
+    "src/recognition.cpp": "load_arkocr_frame：接受的 schema 与 capture.format、package_id 格式、manifest 与帧 JSON 字段校验、尺寸/像素/文件上限",
+    "src/state.cpp": "状态记录对 arkocr source_format、包 ID、帧序号、captured_at_utc、source_time_100ns 的关联校验",
+    "docs/arkocr-input.md": "数据包输入契约：UI 缩放 100、默认 HUD 皮肤、支持的客户区尺寸、默认皮肤倒计时描述（AOR GUI 与 README 的玩家设置提示来源）",
+    "docs/state-records.md": "package_frame 关联字段的文档",
+    "src/windows.cpp": "游戏窗口判定与窗口字段；AOR 自 f938335 分叉，标题已有意改为完全相等",
+    "src/wgc.cpp": "WGC 会话、客户区裁剪、source_time_100ns 来源；AOR 自 f938335 分叉",
+    "src/core.cpp": "采集共享辅助函数；AOR 自 f938335 分叉",
+    "src/internal.hpp": "采集内部声明；AOR 自 f938335 分叉",
+    "include/stronghold/capture.hpp": "窗口与帧类型：AOR 帧 JSON 的 client、window、dpi 字段来源",
+    "docs/capture.md": "采集设计：窗口筛选、WGC 边框与裁剪策略"
+  },
+  "pickaxe": "arkocr-package|load_arkocr_frame|jpeg_q95_444|UnityWndClass",
+  "pickaxeScope": ["src", "include", "docs", ":(exclude)src/*_tests.cpp"]
+}
